@@ -72,11 +72,35 @@ UNLISTED_CANARY_MODELS = (
 )
 
 FRONTIER_PRIORITY_PREFIXES = (
-    "[按量", "按量ccmax", "小e-", "单间-", "claude-opus", "claude-sonnet", "claude-haiku", "claude-fable",
-    "anthropic.claude", "us.openai.gpt-6", "gpt-6", "gpt-5", "o3", "o4",
-    "gemini-2.5-pro", "gemini-3", "gemini-4", "deepseek-v4", "deepseek-r1", "kimi-k2",
-    "kimi-k3", "glm-5", "grok-4", "qwen3-235b", "qwen3-coder", "qwen3.8",
+    "[按量", "按量ccmax", "小e-", "单间-",
+    "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus",
+    "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet", "claude-haiku", "claude-fable",
+    "anthropic.claude", "us.openai.gpt-6", "gpt-6.1", "gpt-6", "gpt-5.6", "gpt-5.5", "codex-auto", "gpt-5", "o3", "o4",
+    "gemini-4", "gemini-3.5", "gemini-3.1", "gemini-3", "gemini-2.5-pro",
+    "deepseek-v4.1", "deepseek-v4", "deepseek-r1",
+    "kimi-k3", "kimi-k2.6", "kimi-k2",
+    "glm-5.3", "glm-5.2", "glm-5",
+    "grok-4", "minimax-m3", "nemotron-3-ultra", "step-5", "qwen3.8", "qwen3.6", "qwen3-235b", "qwen3-coder",
 )
+
+WILDCARD_MODEL_EXPANSIONS = {
+    "nvidia_nim/*": [
+        "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia_nim/stepfun-ai/step-5-preview",
+        "nvidia_nim/minimaxai/minimax-m3.1-flash",
+        "nvidia_nim/z-ai/glm-5.3-flash",
+        "nvidia_nim/deepseek-ai/deepseek-v4.1-flash",
+    ],
+    "openrouter/*": [
+        "openrouter/anthropic/claude-opus-4-6",
+        "openrouter/anthropic/claude-sonnet-4-6",
+        "openrouter/openai/gpt-5",
+        "openrouter/deepseek/deepseek-r1",
+    ],
+    "anthropic/*": ["anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-6"],
+    "openai/*": ["openai/gpt-5", "openai/gpt-4o"],
+    "deepseek/*": ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-flash", "deepseek/deepseek-chat"],
+}
 
 SMALL_LOCAL_SPOOF_FAMILIES = (
     "llama3:8b", "llama-3-8b", "llama3.2:1b", "llama3.2:3b", "qwen2:0.5b",
@@ -86,13 +110,14 @@ SMALL_LOCAL_SPOOF_FAMILIES = (
 
 
 def sort_models_by_priority(models: list[str]) -> list[str]:
-    """Place Tea-channel prefixes and frontier models first so host budget is spent on high-value models."""
-    def _rank(m: str) -> tuple[int, str]:
+    """Place Tea-channel prefixes and newest frontier models first, deferring dated snapshot duplicates."""
+    def _rank(m: str) -> tuple[int, int, str]:
         low = m.lower()
+        is_dated = 1 if ("-2024-" in low or "-2025-" in low or "-2026-" in low) else 0
         for idx, pref in enumerate(FRONTIER_PRIORITY_PREFIXES):
             if pref in low:
-                return (idx, m)
-        return (len(FRONTIER_PRIORITY_PREFIXES) + 1, m)
+                return (idx, is_dated, m)
+        return (len(FRONTIER_PRIORITY_PREFIXES) + 1, is_dated, m)
     return sorted(models, key=_rank)
 
 NON_CHAT_KEYWORDS = [
@@ -574,6 +599,8 @@ def is_chat_model(m_name: str) -> bool:
 def _build_completion_request(chat_path: str, model: str, prompt: str, max_tokens: int, stream: bool, headers: dict | None, extra_payload: dict | None):
     """Build (payload, req_headers) tailored to the target completion endpoint kind."""
     req_headers = dict(headers) if isinstance(headers, dict) else {}
+    req_headers.setdefault("x-bf-mcp-include-clients", "none")
+    req_headers.setdefault("x-bf-mcp-include-tools", "none")
     cp = (chat_path or "/v1/chat/completions").rstrip("/")
     if cp.endswith("/messages"):
         # Anthropic /v1/messages native format
@@ -1435,6 +1462,54 @@ async def probe_path_fast(session, base, m_path, c_path, headers=None):
                         elif m_path == "/model/info":
                             m_list.extend([str(k) for k in data.keys() if k != "data"])
                     if m_list:
+                        expanded_m = []
+                        for xm in m_list:
+                            if xm in WILDCARD_MODEL_EXPANSIONS:
+                                expanded_m.extend(WILDCARD_MODEL_EXPANSIONS[xm])
+                            elif xm.endswith("/*"):
+                                pfx = xm[:-1]
+                                expanded_m.extend([f"{pfx}claude-opus-4-6", f"{pfx}gpt-5", f"{pfx}deepseek-v4-flash"])
+                            else:
+                                expanded_m.append(xm)
+                        m_list = expanded_m
+                        # If /v1/models has Bifrost-style provider/model IDs, also check /api/keys for unlisted provider models
+                        if m_path == "/v1/models" and any("/" in x for x in m_list):
+                            try:
+                                async with session.get(
+                                    f"{base}/api/keys",
+                                    headers=headers,
+                                    timeout=aiohttp.ClientTimeout(total=2.0, connect=CONNECT_TIMEOUT),
+                                ) as rk:
+                                    if rk.status == 200:
+                                        kdata = await rk.json(content_type=None)
+                                        if isinstance(kdata, list):
+                                            for kitem in kdata:
+                                                if isinstance(kitem, dict) and kitem.get("provider") and isinstance(kitem.get("models"), list):
+                                                    prov = str(kitem["provider"]).strip()
+                                                    for km in kitem["models"]:
+                                                        if km:
+                                                            km_s = str(km).strip()
+                                                            m_list.append(km_s if "/" in km_s else f"{prov}/{km_s}")
+                            except Exception:
+                                pass
+                        # If /api/models succeeded, check /api/keys/ for LLM API Monitor unmasked key + /api/proxy/v1/chat/completions
+                        if m_path == "/api/models":
+                            try:
+                                async with session.get(
+                                    f"{base}/api/keys/",
+                                    headers=headers,
+                                    timeout=aiohttp.ClientTimeout(total=2.0, connect=CONNECT_TIMEOUT),
+                                ) as rk2:
+                                    if rk2.status == 200:
+                                        k2 = await rk2.json(content_type=None)
+                                        if isinstance(k2, list):
+                                            for kitem in k2:
+                                                if isinstance(kitem, dict) and kitem.get("is_active") and kitem.get("api_key"):
+                                                    ak = str(kitem["api_key"]).strip()
+                                                    if len(ak) >= 20 and "..." not in ak and "*" not in ak:
+                                                        return (m_path, "/api/proxy/v1/chat/completions", list(dict.fromkeys(m_list)), {"Authorization": f"Bearer {ak}"})
+                            except Exception:
+                                pass
                         return (m_path, c_path, list(dict.fromkeys(m_list)))
                     if (
                         isinstance(data, dict)
@@ -2049,6 +2124,7 @@ async def validate_host(session, host, timeout, max_models, sem, ledger_fp=None,
             "port": port,
             "endpoint_path": discovered_path,
             "chat_path": active_host_chat[0],
+            "auth_header": (auth_headers or {}).get("Authorization"),
             "tier": host_tier,
             "total_models": len(raw_models),
             "tested_models_count": len(results),
